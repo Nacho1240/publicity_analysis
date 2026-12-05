@@ -100,6 +100,11 @@ class Config:
     # Linear probe sobre embeddings precalculados (sección 7b)
     embedding_views: int = 4       # vistas aumentadas por imagen, solo para entrenar el probe
     probe_Cs: tuple = (1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 0.1, 0.3, 1.0)
+    # [UMBRAL] Sesgos que se suman a la log-probabilidad de Negative antes del argmax. Se elige
+    # uno por CV interna (solo con datos de entrenamiento) y se agrega una fila lp_<modelo>_umbral
+    # junto a la de argmax, que no cambia. () desactiva el umbral. Notebooks 13 y 14: +1,5 a
+    # +2,4 puntos de macro-F1 con CV 5x5 (el balanceo de clases hace predecir Negative de más).
+    probe_bias_grid: tuple = tuple(round(-4 + 0.25 * i, 2) for i in range(33))
     cv_splits: int = 5
     cv_repeats: int = 5
 
@@ -852,9 +857,50 @@ def _select_C_cv(X, y, cfg: Config, seed: int) -> float:
     return cfg.probe_Cs[int(np.argmax(scores))]
 
 
+def _with_bias(log_proba: np.ndarray, bias: float) -> np.ndarray:
+    """[UMBRAL] Decisión con umbral: argmax tras sumar `bias` a la log-probabilidad de Negative.
+    bias < 0 exige más evidencia para predecir Negative; bias = 0 es el argmax de siempre."""
+    z = np.array(log_proba, dtype=float, copy=True)
+    z[:, 2] += bias
+    return z.argmax(1)
+
+
+def _log_proba(clf, X) -> np.ndarray:
+    return np.log(np.clip(clf.predict_proba(X), 1e-12, None))
+
+
+def _oof_log_proba(X, y, C: float, seed: int) -> np.ndarray:
+    from sklearn.model_selection import StratifiedKFold, cross_val_predict
+    skf = StratifiedKFold(5, shuffle=True, random_state=seed)
+    P = cross_val_predict(_probe(C, seed), X, y, cv=skf, n_jobs=-1, method='predict_proba')
+    return np.log(np.clip(P, 1e-12, None))
+
+
+def _best_bias(y, log_proba, cfg: Config) -> tuple:
+    scores = [compute_metrics(y, _with_bias(log_proba, b))[cfg.selection_metric]
+              for b in cfg.probe_bias_grid]
+    i = int(np.argmax(scores))
+    return cfg.probe_bias_grid[i], scores[i]
+
+
+def _select_C_bias_cv(X, y, cfg: Config, seed: int) -> tuple:
+    """[UMBRAL] Igual que _select_C_cv (mismos pliegues y sondas), pero guarda las probabilidades
+    fuera de pliegue. Devuelve (C para argmax, C para umbral, sesgo). El C de argmax es el mismo
+    que elegiría _select_C_cv, así que la fila de argmax no cambia."""
+    LP = [_oof_log_proba(X, y, C, seed) for C in cfg.probe_Cs]
+    argmax_scores = [compute_metrics(y, lp.argmax(1))[cfg.selection_metric] for lp in LP]
+    C0 = cfg.probe_Cs[int(np.argmax(argmax_scores))]
+    best = [_best_bias(y, lp, cfg) for lp in LP]
+    j = int(np.argmax([sc for _, sc in best]))
+    return C0, cfg.probe_Cs[j], best[j][0]
+
+
 def run_embedding_final(key: str, emb: dict, df: pd.DataFrame, cfg: Config) -> list:
     """Protocolo de la Tabla III: mismas particiones y semillas que las CNN y el SVM.
-    Se entrena en train, se elige C en val y se evalúa UNA vez en el test fijo."""
+    Se entrena en train, se elige C en val y se evalúa UNA vez en el test fijo.
+    [UMBRAL] Con cfg.probe_bias_grid se agrega la fila lp_<key>_umbral: el mismo C y la misma
+    sonda, con un sesgo para Negative elegido por CV interna de 5 pliegues sobre train (val, con
+    ~12 Negative, es demasiado chico para elegirlo)."""
     pos = {img: i for i, img in enumerate(df['image'])}
     y_all = df['label'].values
     results = []
@@ -871,6 +917,14 @@ def run_embedding_final(key: str, emb: dict, df: pd.DataFrame, cfg: Config) -> l
         m = compute_metrics(y_all[idx['test']], best[2].predict(emb['X'][idx['test']]))
         m.update({'exp': f'lp_{key}', 'arch': f'{key}+LR', 'seed': seed, 'C': best[1]})
         results.append(m)
+        if cfg.probe_bias_grid:
+            tr = idx['train']
+            bias, _ = _best_bias(y_all[tr], _oof_log_proba(emb['X'][tr], y_all[tr], best[1], seed), cfg)
+            m = compute_metrics(y_all[idx['test']],
+                                _with_bias(_log_proba(best[2], emb['X'][idx['test']]), bias))
+            m.update({'exp': f'lp_{key}_umbral', 'arch': f'{key}+LR', 'seed': seed, 'C': best[1],
+                      'bias_Negative': bias})
+            results.append(m)
     return results
 
 
@@ -878,10 +932,15 @@ def run_embedding_cv(key: str, emb: dict, df: pd.DataFrame, cfg: Config) -> list
     """Validación cruzada estratificada repetida (cfg.cv_repeats × cfg.cv_splits) sobre las
     2.000 imágenes. En cada repetición todas las imágenes (incluidas las 77 Negative) se
     predicen una vez fuera de pliegue; las métricas se calculan por repetición, así que
-    summarize() da media ± IC95% sobre repeticiones."""
+    summarize() da media ± IC95% sobre repeticiones.
+    [UMBRAL] Con cfg.probe_bias_grid, la CV interna elige además el par (C, sesgo de Negative)
+    con las mismas probabilidades fuera de pliegue, y se agrega la fila lp_<key>_umbral. La fila
+    lp_<key> (argmax) es idéntica a la de antes."""
     from sklearn.model_selection import StratifiedKFold
+    umbral = bool(cfg.probe_bias_grid)
     path = os.path.join(cfg.output_dir, 'embeddings',
-                        f'cv_{key}_v{cfg.embedding_views}_{cfg.cv_repeats}x{cfg.cv_splits}.json')
+                        f'cv_{key}_v{cfg.embedding_views}_{cfg.cv_repeats}x{cfg.cv_splits}'
+                        + ('_umbral' if umbral else '') + '.json')
     if os.path.exists(path):
         print(f'{key}: CV ya calculada, se carga {path}')
         with open(path, encoding='utf-8') as f:
@@ -891,16 +950,33 @@ def run_embedding_cv(key: str, emb: dict, df: pd.DataFrame, cfg: Config) -> list
     for rep in range(cfg.cv_repeats):
         seed = cfg.test_seed + rep
         pred = np.full(len(y_all), -1)
-        Cs = []
+        pred_u = np.full(len(y_all), -1)
+        Cs, Cs_u, biases = [], [], []
         skf = StratifiedKFold(cfg.cv_splits, shuffle=True, random_state=seed)
         for tr, te in skf.split(emb['X'], y_all):
-            C = _select_C_cv(emb['X'][tr], y_all[tr], cfg, seed)
-            pred[te] = _fit_probe(emb, tr, y_all, C, seed).predict(emb['X'][te])
+            if umbral:
+                C, C_u, bias = _select_C_bias_cv(emb['X'][tr], y_all[tr], cfg, seed)
+            else:
+                C = _select_C_cv(emb['X'][tr], y_all[tr], cfg, seed)
+            clf = _fit_probe(emb, tr, y_all, C, seed)
+            pred[te] = clf.predict(emb['X'][te])
             Cs.append(C)
+            if umbral:
+                clf_u = clf if C_u == C else _fit_probe(emb, tr, y_all, C_u, seed)
+                pred_u[te] = _with_bias(_log_proba(clf_u, emb['X'][te]), bias)
+                Cs_u.append(C_u)
+                biases.append(bias)
         m = compute_metrics(y_all, pred)
         m.update({'exp': f'lp_{key}', 'arch': f'{key}+LR', 'seed': rep, 'C_per_fold': Cs})
         results.append(m)
-        print(f'{key}, repetición {rep}: macro-F1={m["macro_f1"]:.3f}  acc={m["accuracy"]:.3f}')
+        msg = f'{key}, repetición {rep}: macro-F1={m["macro_f1"]:.3f}  acc={m["accuracy"]:.3f}'
+        if umbral:
+            mu = compute_metrics(y_all, pred_u)
+            mu.update({'exp': f'lp_{key}_umbral', 'arch': f'{key}+LR', 'seed': rep,
+                       'C_per_fold': Cs_u, 'bias_Negative_per_fold': biases})
+            results.append(mu)
+            msg += f'  · con umbral {mu["macro_f1"]:.3f} (sesgo mediano {np.median(biases):+.2f})'
+        print(msg)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(results, f, indent=2, default=float)
